@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, getContentType } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, getContentType } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const QRCode = require('qrcode'); // Add this
 const fs = require('fs');
@@ -170,9 +170,43 @@ function extractMessageDetails(msg) {
     return out;
 }
 
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+async function resolveWaVersion() {
+    if (cachedWaVersion && Date.now() - cachedWaVersionAt < 60 * 60 * 1000) {
+        return cachedWaVersion;
+    }
+
+    const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+    if (live?.isLatest && Array.isArray(live.version) && live.version.length === 3) {
+        cachedWaVersion = live.version;
+        cachedWaVersionAt = Date.now();
+        console.log(`Using WhatsApp Web version ${live.version.join('.')} from web.whatsapp.com`);
+        return cachedWaVersion;
+    }
+
+    const response = await fetch('https://web.whatsapp.com/sw.js', {
+        headers: {
+            'sec-fetch-site': 'none',
+            'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        signal: AbortSignal.timeout(8000)
+    });
+    const text = await response.text();
+    const match = text.match(/\\?"client_revision\\?":\s*(\d+)/);
+    if (!match) {
+        throw new Error('Could not read the current WhatsApp Web version');
+    }
+    cachedWaVersion = [2, 3000, Number(match[1])];
+    cachedWaVersionAt = Date.now();
+    console.log(`Using WhatsApp Web version ${cachedWaVersion.join('.')} from sw.js`);
+    return cachedWaVersion;
+}
+
 async function startSocket() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await resolveWaVersion();
 
     const sock = makeWASocket({
         version,
@@ -216,8 +250,13 @@ async function startSocket() {
         }
 
         if (connection === 'close') {
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            console.log('Connection closed:', lastDisconnect?.error, 'Reconnecting:', shouldReconnect);
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            console.log('Connection closed. status=', statusCode, 'Reconnecting:', shouldReconnect);
+            if (statusCode === 405) {
+                cachedWaVersion = null;
+                cachedWaVersionAt = 0;
+            }
             if (shouldReconnect) startSocket();
         } else if (connection === 'open') {
             console.log('WhatsApp connected!');

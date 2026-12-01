@@ -749,6 +749,7 @@ curl -X POST http://localhost:3000/api/messages/send \
 
         let currentSessionId = null;
         let currentToken = null;
+        let pendingQr = null;
         let adminToken = localStorage.getItem('adminToken');
 
         // Check if user is logged in on page load
@@ -935,6 +936,10 @@ curl -X POST http://localhost:3000/api/messages/send \
                         document.getElementById('tokenDisplay').style.display = 'block';
                         document.getElementById('qrSection').style.display = 'block';
                         showStatus('Waiting for QR code...', 'info');
+                        if (pendingQr && pendingQr.sessionId === currentSessionId) {
+                            showQr(pendingQr);
+                            pendingQr = null;
+                        }
                     } else {
                         showStatus('Failed to create session: ' + data.error, 'error');
                         btn.disabled = false;
@@ -948,10 +953,25 @@ curl -X POST http://localhost:3000/api/messages/send \
                 });
         }
 
+        function showQr(data) {
+            document.getElementById('qrCode').src = data.qr;
+            document.getElementById('qrSection').style.display = 'block';
+            showStatus('Scan this QR code with your WhatsApp app', 'info');
+        }
+
         socket.on('qr', (data) => {
+            if (!currentSessionId) {
+                pendingQr = data;
+                return;
+            }
             if (data.sessionId === currentSessionId) {
-                document.getElementById('qrCode').src = data.qr;
-                showStatus('Scan this QR code with your WhatsApp app', 'info');
+                showQr(data);
+            }
+        });
+
+        socket.on('session-error', (data) => {
+            if (data.sessionId === currentSessionId && data.message) {
+                showStatus(data.message, 'error');
             }
         });
 

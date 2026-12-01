@@ -2,7 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const { createServer } = require('http');
 const { Server } = require('socket.io');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, getContentType, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, getContentType, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const QRCode = require('qrcode');
 const fs = require('fs');
@@ -432,6 +432,67 @@ function loadSessions() {
     }
 }
 
+// WhatsApp rejects the revision published by fetchLatestBaileysVersion()
+// (it still says that stale GitHub constant is "latest"). Read the revision
+// the real WhatsApp Web client is serving, and remember it briefly so a
+// reconnect storm does not refetch sw.js for every session.
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+const WA_VERSION_TTL_MS = 60 * 60 * 1000;
+
+function rememberWaVersion(version, source) {
+    cachedWaVersion = version;
+    cachedWaVersionAt = Date.now();
+    console.log(`Using WhatsApp Web version ${version.join('.')} from ${source}`);
+    return version;
+}
+
+async function readWaWebVersionFromSw() {
+    const response = await fetch('https://web.whatsapp.com/sw.js', {
+        method: 'GET',
+        headers: {
+            'sec-fetch-site': 'none',
+            'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        signal: AbortSignal.timeout(8000)
+    });
+    if (!response.ok) {
+        throw new Error(`sw.js responded ${response.status}`);
+    }
+    const text = await response.text();
+    const match = text.match(/\\?"client_revision\\?":\s*(\d+)/);
+    if (!match) {
+        throw new Error('client_revision not found in sw.js');
+    }
+    return [2, 3000, Number(match[1])];
+}
+
+async function resolveWaVersion() {
+    if (cachedWaVersion && Date.now() - cachedWaVersionAt < WA_VERSION_TTL_MS) {
+        return cachedWaVersion;
+    }
+
+    if (typeof fetchLatestWaWebVersion === 'function') {
+        try {
+            const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+            if (live?.isLatest && Array.isArray(live.version) && live.version.length === 3) {
+                return rememberWaVersion(live.version, 'web.whatsapp.com');
+            }
+            const reason = live?.error?.message || live?.error || 'library returned its bundled revision';
+            console.warn(`[wa-version] Live fetch was not current: ${reason}`);
+        } catch (err) {
+            console.warn(`[wa-version] fetchLatestWaWebVersion failed: ${err.message}`);
+        }
+    }
+
+    try {
+        return rememberWaVersion(await readWaWebVersionFromSw(), 'sw.js');
+    } catch (err) {
+        console.error(`[wa-version] Could not read web.whatsapp.com/sw.js: ${err.message}`);
+        throw new Error('Could not read the current WhatsApp Web version. QR pairing and reconnect will fail until web.whatsapp.com is reachable.');
+    }
+}
+
 function resolveSelfNumber(sock, sessionId) {
     try {
         const jid = sock?.user?.id || sock?.user?.jid || null;
@@ -481,7 +542,7 @@ async function startWhatsAppSession(sessionId, existingToken = null) {
 
     try {
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await resolveWaVersion();
 
         const sock = makeWASocket({
             version,
@@ -507,16 +568,35 @@ async function startWhatsAppSession(sessionId, existingToken = null) {
             }
 
             if (connection === 'close') {
-                const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-                console.log(`Session ${sessionId} closed. Reconnecting:`, shouldReconnect);
-                
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const loggedOut = statusCode === DisconnectReason.loggedOut;
+                console.log(`Session ${sessionId} closed. status=${statusCode || 'unknown'} reconnect=${!loggedOut}`);
+
+                // 405 means WhatsApp rejected the client revision. Drop the cache
+                // so the next attempt reads sw.js again instead of reusing it.
+                if (statusCode === 405) {
+                    cachedWaVersion = null;
+                    cachedWaVersionAt = 0;
+                    io.emit('session-error', {
+                        sessionId,
+                        statusCode,
+                        message: 'WhatsApp rejected the client version (405). Retrying with the current WhatsApp Web version...'
+                    });
+                } else if (loggedOut) {
+                    io.emit('session-error', {
+                        sessionId,
+                        statusCode,
+                        message: 'This WhatsApp account was logged out. Connect a new session and scan the QR code.'
+                    });
+                }
+
                 sessionInfo.status = 'disconnected';
                 saveSessions();
-                io.emit('disconnected', { sessionId });
+                io.emit('disconnected', { sessionId, statusCode });
                 
                 const preservedToken = sessionTokens.get(sessionId) || sessionInfo.token;
 
-                if (shouldReconnect) {
+                if (!loggedOut) {
                     // Preserve the existing token on automatic reconnects so clients keep the same auth
                     sessions.delete(sessionId);
                     if (preservedToken) sessionTokens.set(sessionId, preservedToken);
@@ -614,6 +694,10 @@ app.post('/api/sessions/create', validateAdminToken, async (req, res) => {
     try {
         const sessionId = uuidv4();
         await startWhatsAppSession(sessionId);
+        if (!sessions.has(sessionId)) {
+            sessionTokens.delete(sessionId);
+            return res.status(500).json({ success: false, error: 'WhatsApp connection failed to start. Check the server log.' });
+        }
         const token = sessionTokens.get(sessionId);
         res.json({ success: true, sessionId, token });
     } catch (err) {
